@@ -18,8 +18,10 @@ import {
   fetchUploadStatus,
   cancelTicket,
   downloadOutput,
+  confirmLabelMap,
 } from "./api.js";
 import { STATUS_POLL_CONFIG } from "./config.js";
+import { APP_VERSION } from "./version.js";
 
 /**
  * Simple in-memory state for the current page.
@@ -45,6 +47,9 @@ const state = {
   // For log deduplication
   lastStatusState: null,
   lastUploadProgressPct: null,
+
+  // To ensure we only pop the modal once per job
+  labelMappingShown: false,
 };
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -132,6 +137,12 @@ document.addEventListener("DOMContentLoaded", () => {
   appendLogLine('Ready. Select a dataset ZIP and click "Upload & Process".');
   updateFileInfo(null);
   refreshNextButtonState();
+
+  // Set version
+  const verEl = document.getElementById("appVersion");
+  if (verEl) {
+    verEl.textContent = `v${APP_VERSION}`;
+  }
 });
 
 /**
@@ -163,7 +174,8 @@ function isProcessingTicketState(ticketState) {
     ticketState === "uploaded" ||
     ticketState === "extracting_label_meta" ||
     ticketState === "labels_meta_extracted" ||
-    ticketState === "processing_dataset"
+    ticketState === "processing_dataset" ||
+    ticketState === "waiting_for_label_map"
   );
 }
 
@@ -203,6 +215,7 @@ function refreshNextButtonState() {
   }
 
   // Error / cancelled / unknown -> Start over
+  console.log("refreshNextButtonState: Falling through to Start over. isProcessing=", isProcessingTicketState(state.ticketState));
   setNextButtonLabel("Start over");
   setNextButtonEnabled(true);
 }
@@ -373,6 +386,18 @@ async function pollStatusOnce() {
       }
     }
 
+    // Check for label mapping intervention
+    if (backendState === "waiting_for_label_map" && !state.labelMappingShown) {
+      console.log("Triggering label mapping modal for state:", backendState);
+      state.labelMappingShown = true;
+
+
+      const metaValues = status.label_meta || {};
+      const labels = Array.isArray(metaValues.labels) ? metaValues.labels : [];
+      showLabelMappingModal(labels);
+      return;
+    }
+
     // Stop polling for terminal failure states.
     // For "ready" we keep polling so TTL doesn't delete the ticket
     // while the user is looking at the page.
@@ -384,6 +409,7 @@ async function pollStatusOnce() {
       stopStatusPolling();
     }
 
+    console.log("Calling refreshNextButtonState with state:", state.ticketState);
     refreshNextButtonState();
   } catch (err) {
     console.error("Status polling error:", err);
@@ -414,6 +440,7 @@ async function handleStartUpload() {
   state.ticketId = ticketId;
   state.ticketState = "uploading";
   state.labelMetaShown = false;
+  state.labelMappingShown = false;
   state.lastStatusState = null;
   state.lastUploadProgressPct = null;
 
@@ -558,6 +585,7 @@ function resetFrontendState() {
   state.ticketState = "idle";
   state.isUploading = false;
   state.labelMetaShown = false;
+  state.labelMappingShown = false;
   state.lastStatusState = null;
   state.lastUploadProgressPct = null;
 
@@ -567,4 +595,138 @@ function resetFrontendState() {
   appendLogLine('Ready. Select a dataset ZIP and click "Upload & Process".');
 
   refreshNextButtonState();
+}
+
+/**
+ * Shows the label mapping modal and handles the user interaction.
+ * @param {Array} labels - Array of { name: string, count: number }
+ */
+function showLabelMappingModal(labels) {
+  console.log("showLabelMappingModal called with labels:", labels);
+  const modal = document.getElementById("labelMappingModal");
+  const tbody = document.getElementById("labelMappingBody");
+  const confirmBtn = document.getElementById("confirmMappingBtn");
+
+  console.log("Modal elements check:", { modal: !!modal, tbody: !!tbody, confirmBtn: !!confirmBtn });
+
+  if (!modal || !tbody || !confirmBtn) {
+    console.error("Modal elements missing");
+    return;
+  }
+
+  // Reset button state
+  confirmBtn.disabled = false;
+  confirmBtn.textContent = "Proceed";
+
+  // Clear previous rows
+  tbody.innerHTML = "";
+
+  // Get unique names just in case
+  const uniqueNames = new Set();
+
+  // Sort by name
+  const sortedLabels = [...labels].sort((a, b) => {
+    const na = a.name || "";
+    const nb = b.name || "";
+    return na.localeCompare(nb);
+  });
+
+  // Create datalist for suggestions
+  let datalist = document.getElementById("labelSuggestions");
+  if (!datalist) {
+    datalist = document.createElement("datalist");
+    datalist.id = "labelSuggestions";
+    document.body.appendChild(datalist);
+  }
+  datalist.innerHTML = "";
+  sortedLabels.forEach(lbl => {
+    if (lbl.name) {
+      const opt = document.createElement("option");
+      opt.value = lbl.name;
+      datalist.appendChild(opt);
+    }
+  });
+
+  if (sortedLabels.length === 0) {
+    // If no labels found, maybe just auto-proceed? 
+    // For now let user see empty table and click proceed.
+    const row = document.createElement("tr");
+    row.innerHTML = `<td colspan="2" class="muted" style="text-align:center">No labels detected.</td>`;
+    tbody.appendChild(row);
+  }
+
+  sortedLabels.forEach((lbl) => {
+    const originalName = lbl.name || "unknown";
+    if (uniqueNames.has(originalName)) return;
+    uniqueNames.add(originalName);
+
+    const tr = document.createElement("tr");
+
+    // Col 1: Original
+    const tdOrig = document.createElement("td");
+    tdOrig.textContent = originalName;
+    tr.appendChild(tdOrig);
+
+    // Col 2: Target Input
+    const tdTarget = document.createElement("td");
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "mapping-input";
+    input.value = originalName; // default to same name
+    input.dataset.original = originalName;
+
+    input.setAttribute("list", "labelSuggestions");
+    tdTarget.appendChild(input);
+    tr.appendChild(tdTarget);
+
+    tbody.appendChild(tr);
+  });
+
+  // Show modal
+  modal.classList.remove("hidden");
+
+  // Handler for Proceed
+  const onConfirm = async () => {
+    // Disable button to prevent double-click
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = "Sending...";
+
+    // Gather mapping
+    const mapping = {};
+    const inputs = tbody.querySelectorAll("input.mapping-input");
+    inputs.forEach((inp) => {
+      const orig = inp.dataset.original;
+      const val = inp.value.trim();
+      // If empty, fallback to original or maybe skip? Let's fallback to original.
+      mapping[orig] = val || orig;
+    });
+
+    try {
+      appendLogLine("Submitting label mapping...");
+      await confirmLabelMap(state.ticketId, mapping);
+
+      // Success
+      appendLogLine("Label mapping confirmed. Processing resuming...");
+
+      // Hide modal
+      modal.classList.add("hidden");
+
+      // Cleanup event listener (conceptually, though we use {once:true} below)
+
+      // Resume polling
+      startStatusPolling();
+    } catch (err) {
+      console.error("Label map error:", err);
+      showStatus("error", "Failed to submit label mapping: " + err.message);
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = "Proceed";
+      // Don't hide modal so they can retry
+    }
+  };
+
+  // Use { once: true } so we don't accumulate listeners if function called multiple times
+  // (though we guard with labelMappingShown).
+  // Better: remove old listener if any. But here we just clone node or use a variable?
+  // Simplest: `onclick` handler assignment to override previous.
+  confirmBtn.onclick = onConfirm;
 }

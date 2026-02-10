@@ -7,7 +7,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .tickets import set_ticket_state, set_ticket_label_meta, mark_ticket_error
+from .tickets import (
+    set_ticket_state,
+    set_ticket_label_meta,
+    mark_ticket_error,
+    set_ticket_waiting_for_label_map,
+)
 
 
 def parse_cvat_annotations_from_zip(zip_path: Path) -> Dict[str, Any]:
@@ -120,5 +125,6 @@ async def extract_label_meta_for_ticket(ticket_id: str, zip_path: Path) -> None:
 
         label_meta = parsed.get("meta", {})
         await set_ticket_label_meta(ticket_id, label_meta)
+        await set_ticket_waiting_for_label_map(ticket_id)
     except Exception as exc:  # noqa: BLE001
         await mark_ticket_error(ticket_id, f"Label meta extraction failed: {exc}")

@@ -49,6 +49,8 @@ class Ticket:
     # Label metadata (filled after extracting annotations.xml)
     label_meta: Optional[Dict[str, Any]] = None
 
+    label_mapping: Optional[Dict[str, str]] = None
+
     # Path to output zip (once processing completes)
     output_zip_path: Optional[Path] = None
 
@@ -182,6 +184,19 @@ async def set_ticket_label_meta(ticket_id: str, label_meta: Dict[str, Any]) -> N
         ticket.last_seen = now
 
 
+async def set_ticket_waiting_for_label_map(ticket_id: str) -> None:
+    """
+    Set the ticket state to 'waiting_for_label_map'.
+    """
+    now = utc_now()
+    async with TICKETS_LOCK:
+        ticket = TICKETS.get(ticket_id)
+        if ticket is None:
+            return
+        ticket.state = "waiting_for_label_map"
+        ticket.last_seen = now
+
+
 async def get_ticket_snapshot(ticket_id: str) -> Optional[Dict[str, Any]]:
     """
     Return a snapshot dictionary of the ticket suitable for JSON serialization.
@@ -215,6 +230,7 @@ async def get_ticket_snapshot(ticket_id: str) -> Optional[Dict[str, Any]]:
             "error_message": ticket.error_message,
             "label_meta": ticket.label_meta,
             "feature_params": ticket.feature_params,
+            "label_mapping": ticket.label_mapping,
             "output_zip_path": str(ticket.output_zip_path) if ticket.output_zip_path else None,
         }
 

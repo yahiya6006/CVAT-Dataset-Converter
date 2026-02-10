@@ -13,6 +13,10 @@ You can use this to resize your images to a specific width and height. The appli
 3. Crop objects
 You can use this to crop your labeled objects from the images. You can also add some padding around the objects if you want.
 
+4. Interactive Label Mapping
+This feature detects the original labels in your dataset and pauses processing. A popup allows you to rename or merge these labels into your desired target classes before the final conversion starts.
+
+
 ## Frontend
 
 I have built the frontend using very simple tools.

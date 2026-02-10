@@ -128,4 +128,10 @@ def main() -> None:
             server_ui.serve(),
         )
 
-    asyncio.run(run_both())
+    try:
+        asyncio.run(run_both())
+    except KeyboardInterrupt:
+        print("\nStopped by user.")
+
+if __name__ == "__main__":
+    main()

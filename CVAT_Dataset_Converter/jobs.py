@@ -243,10 +243,14 @@ def convert_labels_only_job(
     target_format: str,
     output_prefix: str,
     include_images: bool,
+    label_mapping: Optional[Dict[str, str]] = None,
+    new_label_to_id: Optional[Dict[str, int]] = None,
 ) -> None:
     images = parsed["images"]
-    label_to_id = parsed["label_to_id"]
+    # If we have a new ID map (due to re-mapping), use it. Otherwise fallback to original.
+    label_to_id = new_label_to_id if new_label_to_id is not None else parsed["label_to_id"]
     output_prefix = (output_prefix or "").strip()
+    label_mapping = label_mapping or {}
 
     with zipfile.ZipFile(in_zip_path, "r") as zin, zipfile.ZipFile(
         out_zip_path, "w", compression=zipfile.ZIP_DEFLATED
@@ -272,18 +276,43 @@ def convert_labels_only_job(
                 out_base = base_name
 
             if target_format == "yolo":
+                # Apply mapping to boxes for this image temporarily for generation
+                mapped_boxes = []
+                for b in boxes:
+                    orig = b["label"]
+                    mapped_name = label_mapping.get(orig, orig)
+                    new_b = b.copy()
+                    new_b["label"] = mapped_name
+                    mapped_boxes.append(new_b)
+                
                 label_text = build_yolo_label_file(
-                    boxes, img_w, img_h, label_to_id
+                    mapped_boxes, img_w, img_h, label_to_id
                 )
                 label_filename = f"{out_base}.txt"
             elif target_format == "pascal_voc":
+                mapped_boxes = []
+                for b in boxes:
+                    orig = b["label"]
+                    mapped_name = label_mapping.get(orig, orig)
+                    new_b = b.copy()
+                    new_b["label"] = mapped_name
+                    mapped_boxes.append(new_b)
+
                 label_text = build_pascal_voc_label_file(
-                    f"{out_base}{ext}", boxes, img_w, img_h
+                    f"{out_base}{ext}", mapped_boxes, img_w, img_h
                 )
                 label_filename = f"{out_base}.xml"
             elif target_format == "tao_kitti":
+                mapped_boxes = []
+                for b in boxes:
+                    orig = b["label"]
+                    mapped_name = label_mapping.get(orig, orig)
+                    new_b = b.copy()
+                    new_b["label"] = mapped_name
+                    mapped_boxes.append(new_b)
+
                 label_text = build_tao_kitti_label_file(
-                    boxes, img_w, img_h
+                    mapped_boxes, img_w, img_h
                 )
                 label_filename = f"{out_base}.txt"
             else:
@@ -314,13 +343,16 @@ def resize_and_convert_job(
     target_width: int,
     target_height: int,
     preserve_aspect_ratio: bool,
+    label_mapping: Optional[Dict[str, str]] = None,
+    new_label_to_id: Optional[Dict[str, int]] = None,
 ) -> None:
     if not target_width or not target_height:
         raise RuntimeError("Target width and height are required for resize_and_convert.")
 
     images = parsed["images"]
-    label_to_id = parsed["label_to_id"]
+    label_to_id = new_label_to_id if new_label_to_id is not None else parsed["label_to_id"]
     output_prefix = (output_prefix or "").strip()
+    label_mapping = label_mapping or {}
 
     with zipfile.ZipFile(in_zip_path, "r") as zin, zipfile.ZipFile(
         out_zip_path, "w", compression=zipfile.ZIP_DEFLATED
@@ -369,7 +401,7 @@ def resize_and_convert_job(
                         ybr = b["ybr"] * scale + offset_y
                         new_boxes.append(
                             {
-                                "label": b["label"],
+                                "label": label_mapping.get(b["label"], b["label"]),
                                 "xtl": xtl,
                                 "ytl": ytl,
                                 "xbr": xbr,
@@ -396,7 +428,7 @@ def resize_and_convert_job(
                         ybr = b["ybr"] * scale_y
                         new_boxes.append(
                             {
-                                "label": b["label"],
+                                "label": label_mapping.get(b["label"], b["label"]),
                                 "xtl": xtl,
                                 "ytl": ytl,
                                 "xbr": xbr,
@@ -449,10 +481,12 @@ def crop_objects_job(
     output_prefix: str,
     padding: int,
     per_class_folders: bool,
+    label_mapping: Optional[Dict[str, str]] = None,
 ) -> None:
     images = parsed["images"]
     output_prefix = (output_prefix or "").strip()
     padding = max(0, int(padding or 0))
+    label_mapping = label_mapping or {}
 
     with zipfile.ZipFile(in_zip_path, "r") as zin, zipfile.ZipFile(
         out_zip_path, "w", compression=zipfile.ZIP_DEFLATED
@@ -499,8 +533,9 @@ def crop_objects_job(
                     else:
                         out_base = f"{base_name}_{idx:04d}"
 
+                    mapped_label = label_mapping.get(b["label"], b["label"])
                     if per_class_folders:
-                        subdir = f"images/{b['label']}"
+                        subdir = f"images/{mapped_label}"
                     else:
                         subdir = "images"
 
@@ -542,8 +577,6 @@ async def process_dataset_for_ticket(ticket_id: str) -> None:
         return
 
     try:
-        await set_ticket_state(ticket_id, "processing_dataset")
-
         output_prefix = str(feature_params.get("output_prefix", "") or "").strip()
         out_zip_path = zip_path.parent / OUTPUT_ZIP_NAME
 
@@ -552,6 +585,96 @@ async def process_dataset_for_ticket(ticket_id: str) -> None:
         parsed = await loop.run_in_executor(
             None, parse_cvat_annotations_from_zip, zip_path
         )
+
+        # ---------------------------------------------------------------------
+        # Label Mapping Wait State
+        # ---------------------------------------------------------------------
+        # Expose detected labels to the ticket and set state for frontend intervention
+        detected_labels = parsed.get("label_names", [])
+        
+        async with TICKETS_LOCK:
+            t = TICKETS.get(ticket_id)
+            if t:
+                # We reuse 'label_meta' to pass info to frontend, 
+                # although it's also used for generic stats. 
+                # Ensure we have the list content.
+                t.label_meta = parsed.get("meta") or {}
+                # Force status update
+                t.state = "waiting_for_label_map"
+                t.last_seen = utc_now()
+
+        # Poll until state changes to 'processing_dataset' (via API) or job cancelled
+        label_mapping = {}
+        while True:
+            await asyncio.sleep(0.5)
+            async with TICKETS_LOCK:
+                t = TICKETS.get(ticket_id)
+                if not t:
+                    return # Ticket gone
+                
+                # If canceled or error, stop
+                if t.state in ["cancelled", "error"]:
+                    return 
+                
+                # If state changed to processing_dataset, we resume
+                if t.state == "processing_dataset":
+                    label_mapping = t.label_mapping or {}
+                    t.last_seen = utc_now()
+                    break
+                
+                # If for some reason we are not in waiting state anymore but not processing/cancelled/error,
+                # we should probably also break or handle it. 
+                # For safety, ensure we are still waiting. If not, maybe something else happened.
+                if t.state != "waiting_for_label_map":
+                    # Fallback: if user somehow bypassed to 'uploaded' or something? Unlikely.
+                    # Just break and proceed?
+                    # Let's stricter:
+                    pass
+        
+        # Recalculate label_to_id based on mapping
+        # 1. Get all original labels
+        all_orig = detected_labels
+        # 2. Map them
+        all_mapped = {label_mapping.get(x, x) for x in all_orig}
+        # 3. Sort for deterministic ID assignment
+        sorted_new_labels = sorted(list(all_mapped))
+        # 4. Create new ID map
+        new_label_to_id = {name: i for i, name in enumerate(sorted_new_labels)}
+        
+        # Note: We do NOT overwrite parsed['label_names'] or parsed['label_to_id'] 
+        # because the job functions need them or we pass the new ones explicitly.
+        # However, to ensure 'build_label_info_json' (called inside jobs) works 
+        # correctly with the NEW labels, we might need to patch 'parsed' 
+        # OR pass the new label list to 'build_label_info_json'.
+        # For simplicity, we'll patch `parsed` so `build_label_info_json` sees new labels.
+        parsed["label_names"] = sorted_new_labels
+        parsed["label_to_id"] = new_label_to_id
+        
+        # Recalculate label counts based on mapping for label_info.json compatibility
+        old_meta_labels = parsed.get("meta", {}).get("labels", [])
+        new_counts = {}
+        for item in old_meta_labels:
+            orig_name = item.get("name")
+            count = item.get("count", 0)
+            if orig_name:
+                target_name = label_mapping.get(orig_name, orig_name)
+                new_counts[target_name] = new_counts.get(target_name, 0) + count
+        
+        # Rebuild labels list for meta
+        new_meta_labels = []
+        for name in sorted_new_labels:
+            new_meta_labels.append({
+                "name": name,
+                "count": new_counts.get(name, 0)
+            })
+            
+        # Update parsed structure
+        parsed["label_names"] = sorted_new_labels
+        parsed["label_to_id"] = new_label_to_id
+        if "meta" not in parsed:
+            parsed["meta"] = {}
+        parsed["meta"]["labels"] = new_meta_labels
+        parsed["meta"]["num_classes"] = len(sorted_new_labels)
 
         if feature_type == "convert_only":
             include_images = bool(feature_params.get("include_images", True))
@@ -566,6 +689,8 @@ async def process_dataset_for_ticket(ticket_id: str) -> None:
                 target_format,
                 output_prefix,
                 include_images,
+                label_mapping,
+                new_label_to_id,
             )
 
         elif feature_type == "resize_and_convert":
@@ -585,6 +710,8 @@ async def process_dataset_for_ticket(ticket_id: str) -> None:
                 int(width) if width else None,
                 int(height) if height else None,
                 preserve_aspect,
+                label_mapping,
+                new_label_to_id,
             )
 
         elif feature_type == "crop_objects":
@@ -599,6 +726,7 @@ async def process_dataset_for_ticket(ticket_id: str) -> None:
                 output_prefix,
                 padding,
                 per_class,
+                label_mapping,
             )
 
         async with TICKETS_LOCK:

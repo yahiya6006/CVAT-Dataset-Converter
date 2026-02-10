@@ -206,3 +206,47 @@ export async function downloadOutput(ticketId) {
     filename: `${ticketId}_output.zip`,
   };
 }
+
+/**
+ * Sends the label mapping to the backend to resume processing.
+ *
+ * @param {string} ticketId
+ * @param {Object} mapping - Key-value pairs of old_label -> new_label
+ */
+export async function confirmLabelMap(ticketId, mapping) {
+  if (!ticketId) {
+    throw new Error("ticketId is required.");
+  }
+
+  const url = `${API_BASE_URL}/confirm_label_map`;
+  const formData = new FormData();
+  formData.append("ticket_id", ticketId);
+  formData.append("label_mapping", JSON.stringify(mapping));
+
+  const response = await fetch(url, {
+    method: "POST",
+    body: formData,
+  });
+
+  const contentType = response.headers.get("content-type") || "";
+  const isJson = contentType.includes("application/json");
+
+  if (!response.ok) {
+    let errorMessage = `Confirmation failed with status ${response.status}`;
+    if (isJson) {
+      try {
+        const errorJson = await response.json();
+        if (errorJson && errorJson.detail) {
+          errorMessage = Array.isArray(errorJson.detail)
+            ? errorJson.detail.map((d) => d.msg).join("; ")
+            : String(errorJson.detail);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    throw new Error(errorMessage);
+  }
+
+  return isJson ? response.json() : {};
+}

@@ -195,6 +195,34 @@ def create_app() -> FastAPI:
         return snapshot
 
     # -------------------------------------------------------------------------
+    # Label Map Confirmation endpoint
+    # -------------------------------------------------------------------------
+    @app.post("/confirm_label_map")
+    async def confirm_label_map(
+        ticket_id: str = Form(...),
+        label_mapping: str = Form(..., description="JSON string of old->new label mapping"),
+    ) -> Dict[str, Any]:
+        """
+        Receive label mapping confirmation from user and resume processing.
+        """
+        try:
+            mapping_obj = json.loads(label_mapping)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON for label_mapping") from exc
+
+        async with TICKETS_LOCK:
+            ticket = TICKETS.get(ticket_id)
+            if not ticket:
+                raise HTTPException(status_code=404, detail="Ticket not found")
+            
+            # Update the ticket so the background job sees it and resumes
+            ticket.label_mapping = mapping_obj
+            ticket.state = "processing_dataset"
+            ticket.last_seen = utc_now()
+            
+        return {"status": "ok", "message": "Label mapping confirmed. Resuming..."}
+
+    # -------------------------------------------------------------------------
     # Cancel endpoint
     # -------------------------------------------------------------------------
     @app.post("/cancel")
